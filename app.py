@@ -1,3 +1,4 @@
+from datetime import datetime, timezone, timedelta
 import json
 import logging
 import os
@@ -8,21 +9,26 @@ from flask import Flask, jsonify, request
 import requests
 import websocket
 
-from thuat_toan_v3 import calculate_statistics, predict_next_session
+from thuat_toan_v3 import build_dudoan_response, build_thongke_response
 
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
 app = Flask(__name__)
+app.json.ensure_ascii = False
+app.json.sort_keys = False
 
-# Cấu hình mẫu e368 cho 789club
+# Cấu hình 789club / e368
 WS_URL = os.environ.get("WS_URL", "wss://ws-mini.atpman.net/websocket")
 AUTH_API_URL = os.environ.get("AUTH_API_URL", "https://api.atpman.net/id")
 ORIGIN = os.environ.get("WS_ORIGIN", "https://play.789club.tickets")
 USER_AGENT = os.environ.get("WS_USER_AGENT", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36")
+# Tuỳ chọn: URL JSON history gốc bên ngoài nếu muốn kéo thêm dữ liệu HTTP định kỳ
+UPSTREAM_HISTORY_URL = os.environ.get("UPSTREAM_HISTORY_URL", "").strip()
 
 DB_FILE = os.environ.get("SESSIONS_DB_FILE", "sessions.json")
 MAX_SESSIONS = 1000
 CMD_MSG = [6, "MiniGame", "taixiuCommonPlugin", {"cmd": 2100}]
+VN_TZ = timezone(timedelta(hours=7))
 
 data_lock = threading.Lock()
 auth_lock = threading.Lock()
@@ -43,6 +49,10 @@ DEFAULT_SIGNATURE = (
     "922A7500047A5A3264A96752778884039D1FD44642000ECE62C42F5FC2BD27478FF9EA69820FC61F20"
     "D9DA0EB13420D34DB4EDAA9246C28788A4ABDD878BF0049B4632EAF48E99542619E184E5563820554B7FEFB70B358C"
 )
+
+
+def now_vn_str():
+    return datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def normalize_info_str(info_val):
@@ -91,6 +101,7 @@ state = {
     "last_error": None,
     "updated_at": None,
     "last_refresh_at": None,
+    "ws_attempts": 0,
 }
 
 
@@ -149,14 +160,18 @@ def refresh_auth_from_upstream():
         if isinstance(info_obj, dict) and data.get("wsToken") and not info_obj.get("wsToken"):
             info_obj["wsToken"] = data["wsToken"]
 
-        return apply_new_auth(
+        ok = apply_new_auth(
             info_obj,
             data.get("signature"),
             expire_in=data.get("expireIn"),
             refresh_token=data.get("refreshToken"),
         )
+        if ok:
+            print("[AUTH] Refreshed token from upstream successfully", flush=True)
+        return ok
     except Exception as exc:
         state["last_error"] = f"refresh_failed: {str(exc)[:180]}"
+        print(f"[AUTH] Refresh failed: {exc}", flush=True)
         return False
 
 
@@ -207,14 +222,14 @@ def print_existing_sessions():
         print(format_line(item), flush=True)
 
 
-def save_session(sid, d1, d2, d3):
+def save_session(sid, d1, d2, d3, thoi_gian=None):
     try:
         sid, d1, d2, d3 = int(sid), int(d1), int(d2), int(d3)
     except (ValueError, TypeError):
-        return
+        return False
 
     if sid <= 0 or any(x < 1 or x > 6 for x in (d1, d2, d3)):
-        return
+        return False
 
     total = d1 + d2 + d3
     item = {
@@ -224,15 +239,16 @@ def save_session(sid, d1, d2, d3):
         "DiceSum": total,
         "GameSessionID": sid,
         "LocationIDWin": 2 if total >= 11 else 1,
+        "thoi_gian": thoi_gian or now_vn_str(),
     }
 
     with data_lock:
         items = load_data()
-        if any(x.get("GameSessionID") == sid for x in items):
-            return
+        if any(int(x.get("GameSessionID", 0)) == sid for x in items):
+            return False
 
         items.append(item)
-        items.sort(key=lambda x: x["GameSessionID"], reverse=True)
+        items.sort(key=lambda x: int(x["GameSessionID"]), reverse=True)
         items = items[:MAX_SESSIONS]
 
         tmp_file = f"{DB_FILE}.tmp"
@@ -241,6 +257,7 @@ def save_session(sid, d1, d2, d3):
         os.replace(tmp_file, DB_FILE)
 
     print(format_line(item), flush=True)
+    return True
 
 
 def scan_payload(obj):
@@ -261,15 +278,20 @@ def scan_payload(obj):
             dices = obj["dices"]
         elif isinstance(obj.get("dice"), list) and len(obj["dice"]) == 3:
             dices = obj["dice"]
+        elif isinstance(obj.get("xuc_xac"), list) and len(obj["xuc_xac"]) == 3:
+            dices = obj["xuc_xac"]
         elif all(k in obj for k in ("Dice1", "Dice2", "Dice3")):
             dices = [obj["Dice1"], obj["Dice2"], obj["Dice3"]]
         elif all(k in obj for k in ("dice1", "dice2", "dice3")):
             dices = [obj["dice1"], obj["dice2"], obj["dice3"]]
+        elif all(k in obj for k in ("xuc_xac1", "xuc_xac2", "xuc_xac3")):
+            dices = [obj["xuc_xac1"], obj["xuc_xac2"], obj["xuc_xac3"]]
         elif all(k in obj for k in ("d1", "d2", "d3")):
             dices = [obj["d1"], obj["d2"], obj["d3"]]
 
         if sid is not None and dices is not None:
-            save_session(sid, dices[0], dices[1], dices[2])
+            ts = obj.get("thoi_gian") or obj.get("created_at") or obj.get("time")
+            save_session(sid, dices[0], dices[1], dices[2], thoi_gian=ts)
 
         for val in obj.values():
             if isinstance(val, (dict, list)):
@@ -281,14 +303,18 @@ def check_auth_error(text):
     if "token không hợp lệ" in lowered or "đăng nhập lại" in lowered or "invalid token" in lowered:
         state["auth_ok"] = False
         state["last_error"] = text[:200]
+        print(f"[AUTH] Token rejected by server: {text[:150]}", flush=True)
 
 
 def on_open(ws):
     state["ws_connected"] = True
     state["updated_at"] = int(time.time())
+    print("[WS] Connected -> sending AUTH_MSG", flush=True)
     try:
         ws.send(build_auth_msg())
-    except Exception:
+    except Exception as exc:
+        state["last_error"] = f"ws_send_auth: {str(exc)[:160]}"
+        print(f"[WS] Send auth error: {exc}", flush=True)
         return
 
     cmd_payload = json.dumps(CMD_MSG, separators=(",", ":"))
@@ -320,22 +346,45 @@ def on_message(ws, msg):
 
 def on_error(ws, err):
     state["last_error"] = str(err)[:200]
+    print(f"[WS] Error: {err}", flush=True)
 
 
 def on_close(ws, code, reason):
     if active_ws is ws:
         state["ws_connected"] = False
+    print(f"[WS] Closed: code={code}, reason={reason}", flush=True)
+
+
+def fetch_upstream_history_once():
+    if not UPSTREAM_HISTORY_URL:
+        return
+    try:
+        r = requests.get(UPSTREAM_HISTORY_URL, timeout=10)
+        r.raise_for_status()
+        scan_payload(r.json())
+    except Exception as exc:
+        state["last_error"] = f"upstream_http: {str(exc)[:160]}"
+
+
+def upstream_http_worker():
+    if not UPSTREAM_HISTORY_URL:
+        return
+    while True:
+        fetch_upstream_history_once()
+        time.sleep(5)
 
 
 def ws_worker():
     backoff = 3
     while True:
+        state["ws_attempts"] += 1
         if not state["auth_ok"]:
             refreshed = refresh_auth_from_upstream()
             if refreshed:
                 backoff = 3
                 continue
 
+        print(f"[WS] Connecting attempt #{state['ws_attempts']} -> {WS_URL}", flush=True)
         ws = websocket.WebSocketApp(
             WS_URL,
             header=[f"Origin: {ORIGIN}", f"User-Agent: {USER_AGENT}"],
@@ -346,9 +395,10 @@ def ws_worker():
         )
         set_active_ws(ws)
         try:
-            ws.run_forever(ping_interval=15, ping_timeout=5)
-        except Exception:
-            pass
+            ws.run_forever(ping_interval=20, ping_timeout=10)
+        except Exception as exc:
+            state["last_error"] = f"ws_run: {str(exc)[:180]}"
+            print(f"[WS] run_forever exception: {exc}", flush=True)
 
         with ws_lock:
             if active_ws is ws:
@@ -356,6 +406,22 @@ def ws_worker():
 
         time.sleep(max(backoff, 10) if not state["auth_ok"] else backoff)
         backoff = min(backoff * 2 if backoff < 24 else 24, 24)
+
+
+def format_history_item(item):
+    d1, d2, d3 = int(item["Dice1"]), int(item["Dice2"]), int(item["Dice3"])
+    tong = int(item.get("DiceSum", d1 + d2 + d3))
+    ket_qua = "Tài" if (item.get("LocationIDWin") == 2 or tong >= 11) else "Xỉu"
+    return {
+        "phien": str(item["GameSessionID"]),
+        "xuc_xac": [d1, d2, d3],
+        "xuc_xac1": d1,
+        "xuc_xac2": d2,
+        "xuc_xac3": d3,
+        "tong": tong,
+        "ket_qua": ket_qua,
+        "thoi_gian": item.get("thoi_gian") or now_vn_str(),
+    }
 
 
 @app.route("/")
@@ -378,53 +444,27 @@ def api_history():
 
     with data_lock:
         items = load_data()
-    return jsonify(items[:limit])
+    return jsonify([format_history_item(x) for x in items[:limit]])
 
 
 @app.route("/api/dudoan")
 def api_dudoan():
     with data_lock:
         items = load_data()
-    prediction = predict_next_session(items)
-    latest_sid = items[0]["GameSessionID"] if items else None
-    next_sid = (int(latest_sid) + 1) if latest_sid is not None else None
-    return jsonify({
-        "ok": True,
-        "brand": "789club",
-        "source": "e368",
-        "phien_hien_tai": latest_sid,
-        "phien_du_doan": next_sid,
-        "du_doan": prediction["du_doan"],
-        "xac_suat_tai": prediction["xac_suat_tai"],
-        "xac_suat_xiu": prediction["xac_suat_xiu"],
-        "do_tin_cay": prediction["do_tin_cay"],
-        "mau_cau": prediction["mau_cau"],
-        "phuong_phap": prediction["phuong_phap"],
-        "ly_do": prediction["ly_do"],
-        "so_phien_phan_tich": prediction["so_phien_phan_tich"],
-        "chi_tiet": prediction,
-    })
+    return jsonify(build_dudoan_response(items))
 
 
 @app.route("/api/thongke")
 def api_thongke():
     try:
-        limit = int(request.args.get("limit", 100))
+        limit = int(request.args.get("limit", 250))
     except ValueError:
-        limit = 100
+        limit = 250
     limit = min(max(limit, 1), MAX_SESSIONS)
 
     with data_lock:
         items = load_data()
-    stats = calculate_statistics(items, limit=limit)
-    return jsonify({
-        "ok": True,
-        "brand": "789club",
-        "source": "e368",
-        "pham_vi_phien": limit,
-        "tong_luu_tru": len(items),
-        "thong_ke": stats,
-    })
+    return jsonify(build_thongke_response(items, limit=limit))
 
 
 @app.route("/api/health")
@@ -437,11 +477,12 @@ def api_health():
         "brand": "789club",
         "source": "e368",
         "ws_connected": state["ws_connected"],
+        "ws_attempts": state["ws_attempts"],
         "auth_ok": state["auth_ok"],
         "expire_in": expire_in,
         "saved_count": len(items),
         "max_sessions": MAX_SESSIONS,
-        "latest_session": items[0] if items else None,
+        "latest_session": format_history_item(items[0]) if items else None,
         "last_error": state["last_error"],
         "last_refresh_at": state["last_refresh_at"],
         "updated_at": state["updated_at"],
@@ -479,9 +520,20 @@ def api_auth():
     return jsonify({"ok": True, "reconnecting": True})
 
 
+_workers_started = False
+_workers_lock = threading.Lock()
+
+
 def start_background_worker():
+    global _workers_started
+    with _workers_lock:
+        if _workers_started:
+            return
+        _workers_started = True
     print_existing_sessions()
     threading.Thread(target=ws_worker, daemon=True).start()
+    if UPSTREAM_HISTORY_URL:
+        threading.Thread(target=upstream_http_worker, daemon=True).start()
 
 
 start_background_worker()
