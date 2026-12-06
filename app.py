@@ -9,7 +9,7 @@ from flask import Flask, jsonify, request
 import requests
 import websocket
 
-from thuat_toan_v3 import build_dudoan_response, build_thongke_response
+from thuat_toan_v3 import calculate_statistics, predict_next_session
 
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
@@ -22,7 +22,6 @@ WS_URL = os.environ.get("WS_URL", "wss://ws-mini.atpman.net/websocket")
 AUTH_API_URL = os.environ.get("AUTH_API_URL", "https://api.atpman.net/id")
 ORIGIN = os.environ.get("WS_ORIGIN", "https://play.789club.tickets")
 USER_AGENT = os.environ.get("WS_USER_AGENT", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36")
-# Tuỳ chọn: URL JSON history gốc bên ngoài nếu muốn kéo thêm dữ liệu HTTP định kỳ
 UPSTREAM_HISTORY_URL = os.environ.get("UPSTREAM_HISTORY_URL", "").strip()
 
 DB_FILE = os.environ.get("SESSIONS_DB_FILE", "sessions.json")
@@ -408,10 +407,23 @@ def ws_worker():
         backoff = min(backoff * 2 if backoff < 24 else 24, 24)
 
 
+def _is_tai(item):
+    tong = int(item.get("DiceSum", 0))
+    return item.get("LocationIDWin") == 2 or tong >= 11
+
+
+def _to_code(item):
+    return "TAI" if _is_tai(item) else "XIU"
+
+
+def _to_char(item):
+    return "T" if _is_tai(item) else "X"
+
+
 def format_history_item(item):
     d1, d2, d3 = int(item["Dice1"]), int(item["Dice2"]), int(item["Dice3"])
     tong = int(item.get("DiceSum", d1 + d2 + d3))
-    ket_qua = "Tài" if (item.get("LocationIDWin") == 2 or tong >= 11) else "Xỉu"
+    ket_qua = "Tài" if _is_tai(item) else "Xỉu"
     return {
         "phien": str(item["GameSessionID"]),
         "xuc_xac": [d1, d2, d3],
@@ -421,6 +433,115 @@ def format_history_item(item):
         "tong": tong,
         "ket_qua": ket_qua,
         "thoi_gian": item.get("thoi_gian") or now_vn_str(),
+    }
+
+
+def _call_predictor(ordered_asc):
+    pred = predict_next_session(list(reversed(ordered_asc)))
+    raw_du_doan = str(pred.get("du_doan", "TAI")).upper()
+    if "XIU" in raw_du_doan or "XỈU" in raw_du_doan:
+        du_doan = "XIU"
+        ti_le = float(pred.get("xac_suat_xiu", pred.get("ti_le", 50.0)))
+    else:
+        du_doan = "TAI"
+        ti_le = float(pred.get("xac_suat_tai", pred.get("ti_le", 50.0)))
+    return du_doan, round(ti_le, 1)
+
+
+def build_dudoan_from_app(sessions):
+    if not sessions:
+        return {
+            "phien": 0,
+            "ket_qua": "XỈU",
+            "chi_tiet": "0-0-0",
+            "tong": 0,
+            "phien du doan": 1,
+            "du_doan": "TAI",
+            "ti_le": 50.0,
+            "cau": "",
+        }
+
+    ordered_asc = sorted(sessions, key=lambda x: int(x.get("GameSessionID", 0)))
+    latest = ordered_asc[-1]
+
+    sid = int(latest["GameSessionID"])
+    d1, d2, d3 = int(latest["Dice1"]), int(latest["Dice2"]), int(latest["Dice3"])
+    tong = int(latest.get("DiceSum", d1 + d2 + d3))
+    ket_qua = "TÀI" if _is_tai(latest) else "XỈU"
+
+    du_doan, ti_le = _call_predictor(ordered_asc)
+    cau = "".join(_to_char(x) for x in ordered_asc[-15:])
+
+    return {
+        "phien": sid,
+        "ket_qua": ket_qua,
+        "chi_tiet": f"{d1}-{d2}-{d3}",
+        "tong": tong,
+        "phien du doan": sid + 1,
+        "du_doan": du_doan,
+        "ti_le": ti_le,
+        "cau": cau,
+    }
+
+
+def build_thongke_from_app(sessions, limit=250):
+    if not sessions:
+        return {
+            "tong_phien": 0,
+            "dung": 0,
+            "sai": 0,
+            "ty_le_dung": 0.0,
+            "danh_sach": [],
+        }
+
+    ordered_asc = sorted(sessions, key=lambda x: int(x.get("GameSessionID", 0)))
+    subset = ordered_asc[-limit:]
+    _ = calculate_statistics(subset, limit=min(limit, len(subset)))
+
+    danh_sach_asc = []
+    dung = 0
+    sai = 0
+
+    for idx in range(1, len(subset)):
+        hist_before = subset[:idx]
+        actual_item = subset[idx]
+        pred_code, ti_le = _call_predictor(hist_before)
+        actual_code = _to_code(actual_item)
+        sid = int(actual_item["GameSessionID"])
+
+        if pred_code == actual_code:
+            dung += 1
+            kq_str = f"{actual_code} ✅️"
+        else:
+            sai += 1
+            kq_str = f"{actual_code} ❌"
+
+        danh_sach_asc.append({
+            "phien du doan": sid,
+            "du_doan": pred_code,
+            "ti_le": ti_le,
+            "kết quả": kq_str,
+        })
+
+    next_pred, next_tile = _call_predictor(subset)
+    next_sid = int(subset[-1]["GameSessionID"]) + 1
+    danh_sach_asc.append({
+        "phien du doan": next_sid,
+        "du_doan": next_pred,
+        "ti_le": next_tile,
+        "kết quả": "Đang chờ ⏳",
+    })
+
+    evaluated = dung + sai
+    tong_phien = len(danh_sach_asc)
+    ty_le_dung = round((dung / evaluated) * 100.0, 1) if evaluated > 0 else 0.0
+
+    return {
+        "tong_phien": tong_phien,
+        "dung": dung,
+        "sai": sai,
+        "ty_le_dung": ty_le_dung,
+        "danh_sach": list(reversed(danh_sach_asc)),
     }
 
 
@@ -451,7 +572,7 @@ def api_history():
 def api_dudoan():
     with data_lock:
         items = load_data()
-    return jsonify(build_dudoan_response(items))
+    return jsonify(build_dudoan_from_app(items))
 
 
 @app.route("/api/thongke")
@@ -464,7 +585,7 @@ def api_thongke():
 
     with data_lock:
         items = load_data()
-    return jsonify(build_thongke_response(items, limit=limit))
+    return jsonify(build_thongke_from_app(items, limit=limit))
 
 
 @app.route("/api/health")
