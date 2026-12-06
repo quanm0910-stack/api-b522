@@ -1,0 +1,42 @@
+[
+  {
+    "Dice1": 2,
+    "Dice2": 1,
+    "Dice3": 3,
+    "DiceSum": 6,
+    "GameSessionID": 3239318,
+    "LocationIDWin": 1
+  },
+  {
+    "Dice1": 4,
+    "Dice2": 5,
+    "Dice3": 3,
+    "DiceSum": 12,
+    "GameSessionID": 3239317,
+    "LocationIDWin": 2
+  },
+  {
+    "Dice1": 1,
+    "Dice2": 2,
+    "Dice3": 2,
+    "DiceSum": 5,
+    "GameSessionID": 3239316,
+    "LocationIDWin": 1
+  },
+  {
+    "Dice1": 6,
+    "Dice2": 4,
+    "Dice3": 2,
+    "DiceSum": 12,
+    "GameSessionID": 3239315,
+    "LocationIDWin": 2
+  },
+  {
+    "Dice1": 3,
+    "Dice2": 3,
+    "Dice3": 4,
+    "DiceSum": 10,
+    "GameSessionID": 3239314,
+    "LocationIDWin": 1
+  }
+]

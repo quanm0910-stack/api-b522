@@ -1,0 +1,494 @@
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from flask import Flask, jsonify, request
+import requests
+import websocket
+
+from thuat_toan_v3 import calculate_statistics, predict_next_session
+
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
+
+app = Flask(__name__)
+
+# Cấu hình mẫu e368 cho 789club
+WS_URL = os.environ.get("WS_URL", "wss://ws-mini.atpman.net/websocket")
+AUTH_API_URL = os.environ.get("AUTH_API_URL", "https://api.atpman.net/id")
+ORIGIN = os.environ.get("WS_ORIGIN", "https://play.789club.tickets")
+USER_AGENT = os.environ.get("WS_USER_AGENT", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36")
+
+DB_FILE = os.environ.get("SESSIONS_DB_FILE", "sessions.json")
+MAX_SESSIONS = 1000
+CMD_MSG = [6, "MiniGame", "taixiuCommonPlugin", {"cmd": 2100}]
+
+data_lock = threading.Lock()
+auth_lock = threading.Lock()
+ws_lock = threading.Lock()
+
+DEFAULT_INFO_OBJ = {
+    "ipAddress": "2001:ee0:22b:b608:d1f4:ec2f:f235:745b",
+    "wsToken": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJnZW5kZXIiOjAsImNhblZpZXdTdGF0IjpmYWxzZSwiZGlzcGxheU5hbWUiOiJqb3lib3kzNiIsImJvdCI6MCwiaXNNZXJjaGFudCI6ZmFsc2UsInZlcmlmaWVkQmFua0FjY291bnQiOmZhbHNlLCJwbGF5RXZlbnRMb2JieSI6ZmFsc2UsImN1c3RvbWVySWQiOjY4ODU3Njg1LCJhZmZJZCI6Ijc4OSIsImJhbm5lZCI6ZmFsc2UsImJyYW5kIjoiNzg5LmNsdWIiLCJlbWFpbCI6IiIsInRpbWVzdGFtcCI6MTc5NjU0NTg2NDExNywibG9ja0dhbWVzIjpbXSwiYW1vdW50IjowLCJsb2NrQ2hhdCI6ZmFsc2UsInBob25lVmVyaWZpZWQiOmZhbHNlLCJpcEFkZHJlc3MiOiIyMDAxOmVlMDoyMmI6YjYwODpkMWY0OmVjMmY6ZjIzNTo3NDViIiwibXV0ZSI6ZmFsc2UsImF2YXRhciI6Imh0dHBzOi8vYXBpLnhldWkuaW8vaW1hZ2VzL2F2YXRhci9hdmF0YXJfMDkucG5nIiwicGxhdGZvcm1JZCI6NSwidXNlcklkIjoiMDRlM2U3NGYtMDQ0ZC00ZTExLWExMmEtMDc2YzQxYzQzOGE4IiwiZW1haWxWZXJpZmllZCI6bnVsbCwicmVnVGltZSI6MTc3OTEwOTY0NDA2OSwicGhvbmUiOiIiLCJkZXBvc2l0Ijp0cnVlLCJ1c2VybmFtZSI6IlM4X21xdWFuaXVlbTA5In0.78ghzrV9N2LxduGEjoKqmQdZjXB4Zn1g6bKy831JuYk",
+    "locale": "vi",
+    "userId": "04e3e74f-044d-4e11-a12a-076c41c438a8",
+    "username": "S8_mquaniuem09",
+    "timestamp": 1796545864123,
+    "refreshToken": "977471f72c8d4e0e9364f142fbcea13e.9666a7f0d35f4386b89f9281b83963e8",
+}
+
+DEFAULT_SIGNATURE = (
+    "379E309D075E05039287E7E1EC8CC8C2C5E6E5261EDA475905E47106A408AAE501D3D81EA9F0C915"
+    "922A7500047A5A3264A96752778884039D1FD44642000ECE62C42F5FC2BD27478FF9EA69820FC61F20"
+    "D9DA0EB13420D34DB4EDAA9246C28788A4ABDD878BF0049B4632EAF48E99542619E184E5563820554B7FEFB70B358C"
+)
+
+
+def normalize_info_str(info_val):
+    if isinstance(info_val, str) and info_val.strip():
+        return info_val.strip()
+    if isinstance(info_val, dict):
+        return json.dumps(info_val, separators=(",", ":"))
+    return ""
+
+
+def get_initial_expire_in():
+    raw = os.environ.get("AUTH_EXPIRE_IN", "1796547064123")
+    try:
+        return int(raw)
+    except (ValueError, TypeError):
+        return 1796547064123
+
+
+def get_initial_platform_id():
+    raw = os.environ.get("AUTH_PLATFORM_ID", "5")
+    try:
+        return int(raw)
+    except (ValueError, TypeError):
+        return 5
+
+
+AUTH_PAYLOAD = {
+    "info": normalize_info_str(os.environ.get("AUTH_INFO")) or json.dumps(DEFAULT_INFO_OBJ, separators=(",", ":")),
+    "signature": os.environ.get("AUTH_SIGNATURE", DEFAULT_SIGNATURE).strip(),
+    "expire_in": get_initial_expire_in(),
+}
+
+REFRESH_CONFIG = {
+    "enabled": os.environ.get("AUTH_REFRESH_ENABLED", "1").strip() not in ("0", "false", "False", "no"),
+    "command": "loginToken",
+    "deviceId": os.environ.get("AUTH_DEVICE_ID", "nzkbjxzma10Xe398fVVf").strip(),
+    "hash": os.environ.get("AUTH_HASH", "c9cd872a203a6b01c7692fb1d744e2d0").strip(),
+    "platformId": get_initial_platform_id(),
+    "refreshToken": os.environ.get("AUTH_REFRESH_TOKEN", DEFAULT_INFO_OBJ["refreshToken"]).strip(),
+}
+
+active_ws = None
+state = {
+    "ws_connected": False,
+    "auth_ok": True,
+    "last_error": None,
+    "updated_at": None,
+    "last_refresh_at": None,
+}
+
+
+def apply_new_auth(info_val, signature, expire_in=None, refresh_token=None):
+    info_str = normalize_info_str(info_val)
+    if not info_str or not isinstance(signature, str) or not signature.strip():
+        return False
+
+    with auth_lock:
+        AUTH_PAYLOAD["info"] = info_str
+        AUTH_PAYLOAD["signature"] = signature.strip()
+        if expire_in is not None:
+            AUTH_PAYLOAD["expire_in"] = expire_in
+        if isinstance(refresh_token, str) and refresh_token.strip():
+            REFRESH_CONFIG["refreshToken"] = refresh_token.strip()
+
+    state["auth_ok"] = True
+    state["last_error"] = None
+    state["last_refresh_at"] = int(time.time())
+    set_active_ws(None)
+    return True
+
+
+def refresh_auth_from_upstream():
+    with auth_lock:
+        if not REFRESH_CONFIG.get("enabled"):
+            return False
+        payload = {
+            "command": REFRESH_CONFIG["command"],
+            "deviceId": REFRESH_CONFIG["deviceId"],
+            "hash": REFRESH_CONFIG["hash"],
+            "platformId": REFRESH_CONFIG["platformId"],
+            "refreshToken": REFRESH_CONFIG["refreshToken"],
+            "timestamp": str(int(time.time() * 1000)),
+        }
+
+    try:
+        resp = requests.post(
+            AUTH_API_URL,
+            json=payload,
+            headers={
+                "Origin": ORIGIN,
+                "Referer": f"{ORIGIN}/",
+                "User-Agent": USER_AGENT,
+                "Content-Type": "application/json",
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            return False
+
+        info_obj = data.get("info")
+        if isinstance(info_obj, dict) and data.get("wsToken") and not info_obj.get("wsToken"):
+            info_obj["wsToken"] = data["wsToken"]
+
+        return apply_new_auth(
+            info_obj,
+            data.get("signature"),
+            expire_in=data.get("expireIn"),
+            refresh_token=data.get("refreshToken"),
+        )
+    except Exception as exc:
+        state["last_error"] = f"refresh_failed: {str(exc)[:180]}"
+        return False
+
+
+def build_auth_msg():
+    with auth_lock:
+        payload = {
+            "info": AUTH_PAYLOAD["info"],
+            "signature": AUTH_PAYLOAD["signature"],
+        }
+    return json.dumps([1, "MiniGame", "", "", payload], separators=(",", ":"))
+
+
+def set_active_ws(ws):
+    global active_ws
+    with ws_lock:
+        old = active_ws
+        active_ws = ws
+    if old is not None and old is not ws:
+        try:
+            old.close()
+        except Exception:
+            pass
+
+
+def format_line(item):
+    sid = item["GameSessionID"]
+    d1, d2, d3 = item["Dice1"], item["Dice2"], item["Dice3"]
+    total = item["DiceSum"]
+    win_type = "Tài" if item["LocationIDWin"] == 2 else "Xỉu"
+    return f"#{sid}: {d1}-{d2}-{d3} ({total}) -> {win_type}"
+
+
+def load_data():
+    if not os.path.exists(DB_FILE):
+        return []
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def print_existing_sessions():
+    with data_lock:
+        items = load_data()
+    for item in reversed(items):
+        print(format_line(item), flush=True)
+
+
+def save_session(sid, d1, d2, d3):
+    try:
+        sid, d1, d2, d3 = int(sid), int(d1), int(d2), int(d3)
+    except (ValueError, TypeError):
+        return
+
+    if sid <= 0 or any(x < 1 or x > 6 for x in (d1, d2, d3)):
+        return
+
+    total = d1 + d2 + d3
+    item = {
+        "Dice1": d1,
+        "Dice2": d2,
+        "Dice3": d3,
+        "DiceSum": total,
+        "GameSessionID": sid,
+        "LocationIDWin": 2 if total >= 11 else 1,
+    }
+
+    with data_lock:
+        items = load_data()
+        if any(x.get("GameSessionID") == sid for x in items):
+            return
+
+        items.append(item)
+        items.sort(key=lambda x: x["GameSessionID"], reverse=True)
+        items = items[:MAX_SESSIONS]
+
+        tmp_file = f"{DB_FILE}.tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, DB_FILE)
+
+    print(format_line(item), flush=True)
+
+
+def scan_payload(obj):
+    if isinstance(obj, list):
+        for item in obj:
+            scan_payload(item)
+    elif isinstance(obj, dict):
+        sid = (
+            obj.get("GameSessionID")
+            or obj.get("sessionId")
+            or obj.get("session_id")
+            or obj.get("sid")
+            or obj.get("phien")
+        )
+
+        dices = None
+        if isinstance(obj.get("dices"), list) and len(obj["dices"]) == 3:
+            dices = obj["dices"]
+        elif isinstance(obj.get("dice"), list) and len(obj["dice"]) == 3:
+            dices = obj["dice"]
+        elif all(k in obj for k in ("Dice1", "Dice2", "Dice3")):
+            dices = [obj["Dice1"], obj["Dice2"], obj["Dice3"]]
+        elif all(k in obj for k in ("dice1", "dice2", "dice3")):
+            dices = [obj["dice1"], obj["dice2"], obj["dice3"]]
+        elif all(k in obj for k in ("d1", "d2", "d3")):
+            dices = [obj["d1"], obj["d2"], obj["d3"]]
+
+        if sid is not None and dices is not None:
+            save_session(sid, dices[0], dices[1], dices[2])
+
+        for val in obj.values():
+            if isinstance(val, (dict, list)):
+                scan_payload(val)
+
+
+def check_auth_error(text):
+    lowered = text.lower()
+    if "token không hợp lệ" in lowered or "đăng nhập lại" in lowered or "invalid token" in lowered:
+        state["auth_ok"] = False
+        state["last_error"] = text[:200]
+
+
+def on_open(ws):
+    state["ws_connected"] = True
+    state["updated_at"] = int(time.time())
+    try:
+        ws.send(build_auth_msg())
+    except Exception:
+        return
+
+    cmd_payload = json.dumps(CMD_MSG, separators=(",", ":"))
+
+    def send_cmds():
+        time.sleep(0.5)
+        while active_ws is ws and ws.sock and ws.sock.connected:
+            try:
+                ws.send(cmd_payload)
+            except Exception:
+                break
+            for _ in range(150):
+                if active_ws is not ws or not (ws.sock and ws.sock.connected):
+                    return
+                time.sleep(0.1)
+
+    threading.Thread(target=send_cmds, daemon=True).start()
+
+
+def on_message(ws, msg):
+    text = msg.decode("utf-8", errors="replace") if isinstance(msg, bytes) else str(msg)
+    state["updated_at"] = int(time.time())
+    try:
+        check_auth_error(text)
+        scan_payload(json.loads(text))
+    except Exception:
+        pass
+
+
+def on_error(ws, err):
+    state["last_error"] = str(err)[:200]
+
+
+def on_close(ws, code, reason):
+    if active_ws is ws:
+        state["ws_connected"] = False
+
+
+def ws_worker():
+    backoff = 3
+    while True:
+        if not state["auth_ok"]:
+            refreshed = refresh_auth_from_upstream()
+            if refreshed:
+                backoff = 3
+                continue
+
+        ws = websocket.WebSocketApp(
+            WS_URL,
+            header=[f"Origin: {ORIGIN}", f"User-Agent: {USER_AGENT}"],
+            on_open=on_open,
+            on_message=on_message,
+            on_error=on_error,
+            on_close=on_close,
+        )
+        set_active_ws(ws)
+        try:
+            ws.run_forever(ping_interval=15, ping_timeout=5)
+        except Exception:
+            pass
+
+        with ws_lock:
+            if active_ws is ws:
+                state["ws_connected"] = False
+
+        time.sleep(max(backoff, 10) if not state["auth_ok"] else backoff)
+        backoff = min(backoff * 2 if backoff < 24 else 24, 24)
+
+
+@app.route("/")
+def index():
+    return jsonify({
+        "brand": "789club",
+        "source": "e368",
+        "status": "ok",
+        "endpoints": ["/api/history", "/api/dudoan", "/api/thongke", "/api/health", "/api/auth"],
+    })
+
+
+@app.route("/api/history")
+def api_history():
+    try:
+        limit = int(request.args.get("limit", MAX_SESSIONS))
+    except ValueError:
+        limit = MAX_SESSIONS
+    limit = min(max(limit, 1), MAX_SESSIONS)
+
+    with data_lock:
+        items = load_data()
+    return jsonify(items[:limit])
+
+
+@app.route("/api/dudoan")
+def api_dudoan():
+    with data_lock:
+        items = load_data()
+    prediction = predict_next_session(items)
+    latest_sid = items[0]["GameSessionID"] if items else None
+    next_sid = (int(latest_sid) + 1) if latest_sid is not None else None
+    return jsonify({
+        "ok": True,
+        "brand": "789club",
+        "source": "e368",
+        "phien_hien_tai": latest_sid,
+        "phien_du_doan": next_sid,
+        "du_doan": prediction["du_doan"],
+        "xac_suat_tai": prediction["xac_suat_tai"],
+        "xac_suat_xiu": prediction["xac_suat_xiu"],
+        "do_tin_cay": prediction["do_tin_cay"],
+        "mau_cau": prediction["mau_cau"],
+        "phuong_phap": prediction["phuong_phap"],
+        "ly_do": prediction["ly_do"],
+        "so_phien_phan_tich": prediction["so_phien_phan_tich"],
+        "chi_tiet": prediction,
+    })
+
+
+@app.route("/api/thongke")
+def api_thongke():
+    try:
+        limit = int(request.args.get("limit", 100))
+    except ValueError:
+        limit = 100
+    limit = min(max(limit, 1), MAX_SESSIONS)
+
+    with data_lock:
+        items = load_data()
+    stats = calculate_statistics(items, limit=limit)
+    return jsonify({
+        "ok": True,
+        "brand": "789club",
+        "source": "e368",
+        "pham_vi_phien": limit,
+        "tong_luu_tru": len(items),
+        "thong_ke": stats,
+    })
+
+
+@app.route("/api/health")
+def api_health():
+    with data_lock:
+        items = load_data()
+    with auth_lock:
+        expire_in = AUTH_PAYLOAD.get("expire_in")
+    return jsonify({
+        "brand": "789club",
+        "source": "e368",
+        "ws_connected": state["ws_connected"],
+        "auth_ok": state["auth_ok"],
+        "expire_in": expire_in,
+        "saved_count": len(items),
+        "max_sessions": MAX_SESSIONS,
+        "latest_session": items[0] if items else None,
+        "last_error": state["last_error"],
+        "last_refresh_at": state["last_refresh_at"],
+        "updated_at": state["updated_at"],
+    })
+
+
+@app.route("/api/auth", methods=["POST"])
+def api_auth():
+    body = request.get_json(silent=True) or {}
+    if isinstance(body, list) and len(body) >= 5 and isinstance(body[4], dict):
+        info = body[4].get("info")
+        signature = body[4].get("signature")
+        expire_in = None
+        refresh_token = None
+    elif isinstance(body, dict) and isinstance(body.get("data"), dict):
+        data = body["data"]
+        info = data.get("info")
+        signature = data.get("signature")
+        expire_in = data.get("expireIn")
+        refresh_token = data.get("refreshToken")
+    elif isinstance(body, dict):
+        info = body.get("info")
+        signature = body.get("signature")
+        expire_in = body.get("expireIn") or body.get("expire_in")
+        refresh_token = body.get("refreshToken")
+    else:
+        info = None
+        signature = None
+        expire_in = None
+        refresh_token = None
+
+    if not apply_new_auth(info, signature, expire_in=expire_in, refresh_token=refresh_token):
+        return jsonify({"ok": False, "error": "Thiếu hoặc sai định dạng info/signature"}), 400
+
+    return jsonify({"ok": True, "reconnecting": True})
+
+
+def start_background_worker():
+    print_existing_sessions()
+    threading.Thread(target=ws_worker, daemon=True).start()
+
+
+start_background_worker()
+
+
+if __name__ == "__main__":
+    if "flask.cli" in sys.modules:
+        sys.modules["flask.cli"].show_server_banner = lambda *x: None
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
